@@ -111,6 +111,13 @@ def test_create_initializes_population_directory(tmp_path):
     pop_reopened = reopened_store.current_state()
     assert pop_reopened == pop4
 
+    # can't recreate on an existing population store
+    with pytest.raises(FileExistsError):
+        PopulationStore.create(population_dir, make_population())
+
+    # Can recreate a population state up to a specific delta
+    pop_3_ = store.replay_commits(upto="3_column_manipulation")
+    assert pop_3_ == pop3
 
 
 

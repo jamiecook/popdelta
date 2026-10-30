@@ -69,6 +69,25 @@ class PopulationStore:
     def current_state(self) -> Population:
         return self.read()
 
+    def replay_commits(self, upto: str | None = None) -> Population:
+        names = self.delta_names()
+        if upto is not None:
+            if upto not in names:
+                raise ValueError(f"Unknown delta: {upto}")
+            names = names[: names.index(upto) + 1]
+        population = Population.from_dir(self.deltas_path / names[0])
+        for name in names[1:]:
+            population = self._apply_delta_to_population(population, name)
+        return population
+
+    def _apply_delta_to_population(self, population: Population, name: str) -> Population:
+        delta_path = self.deltas_path / name
+        manifest = json.loads((delta_path / "manifest.json").read_text())
+        tables = {table: getattr(population, table).copy() for table in _TABLE_NAMES}
+        for table, operations in manifest["tables"].items():
+            tables[table] = self._apply_operations(tables[table], operations, delta_path)
+        return Population(**tables)
+
     def apply_delta(self, name: str) -> None:
         delta_path = self.deltas_path / name
         manifest_path = delta_path / "manifest.json"
