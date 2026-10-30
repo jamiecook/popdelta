@@ -52,12 +52,22 @@ class PopulationStore:
             getattr(population, name).to_parquet(initial_delta_path / f"{name}.parquet", index=False)
         return store
 
+    @classmethod
+    def open(cls, path: Path) -> PopulationStore:
+        store = cls(path)
+        if not store.current_state_path.is_dir() or not store.deltas_path.is_dir():
+            raise ValueError(f"Not a population store: {path}")
+        return store
+
     def read(self) -> Population:
         tables = {
             name: pd.read_parquet(self.current_state_path / f"{name}.parquet")
             for name in _TABLE_NAMES
         }
         return Population(**tables)
+
+    def current_state(self) -> Population:
+        return self.read()
 
     def apply_delta(self, name: str) -> None:
         delta_path = self.deltas_path / name

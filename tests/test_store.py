@@ -105,6 +105,15 @@ def test_create_initializes_population_directory(tmp_path):
     assert all(pop4.persons["age"] == current_age[:-1] + 3)
 
 
+    # can open a store from an existing popdelta directory
+    reopened_store = PopulationStore.open(population_dir)
+    assert reopened_store.delta_names() == store.delta_names()
+    pop_reopened = reopened_store.current_state()
+    assert pop_reopened == pop4
+
+
+
+
 def test_delta_directories_are_sorted_by_numeric_id(tmp_path):
     store = PopulationStore.create(tmp_path / "population", make_population())
     write_delta(store, "2_age", [], {})
