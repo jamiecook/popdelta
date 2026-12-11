@@ -130,6 +130,22 @@ def test_create_initializes_population_directory(tmp_path):
         assert store.play_commits(upto=delta_name) == replay_operations_from_genesis(store, delta_name)
 
 
+    # can open a store from an existing popdelta directory
+    reopened_store = PopulationStore.open(population_dir)
+    assert reopened_store.delta_names() == store.delta_names()
+    pop_reopened = reopened_store.current_state()
+    assert pop_reopened == pop4
+
+    # can't recreate on an existing population store
+    with pytest.raises(FileExistsError):
+        PopulationStore.create(population_dir, make_population())
+
+    # Can recreate a population state up to a specific delta
+    pop_3_ = store.replay_commits(upto="3_column_manipulation")
+    assert pop_3_ == pop3
+
+
+
 def test_delta_directories_are_sorted_by_numeric_id(tmp_path):
     store = PopulationStore.create(tmp_path / "population", make_population())
     write_delta(store, "2_age", [], {})

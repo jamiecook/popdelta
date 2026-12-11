@@ -79,6 +79,13 @@ class PopulationStore:
             population.table(name).to_parquet(initial_delta_path / f"{name}.parquet", index=False)
         return store
 
+    @classmethod
+    def open(cls, path: Path) -> PopulationStore:
+        store = cls(path)
+        if not store.current_state_path.is_dir() or not store.deltas_path.is_dir():
+            raise ValueError(f"Not a population store: {path}")
+        return store
+
     def read(self) -> Population:
         tables = {
             name: pd.read_parquet(self.current_state_path / f"{name}.parquet")
@@ -115,6 +122,12 @@ class PopulationStore:
             tables[table_name] = frame.reset_index(drop=True)
 
         return Population(**tables)
+
+    def current_state(self) -> Population:
+        return self.read()
+
+    def replay_commits(self, upto: str | int | None = None) -> Population:
+        return self.play_commits(upto=upto)
 
     def apply_delta(self, name: str) -> None:
         delta_path = self.deltas_path / name
@@ -517,7 +530,13 @@ class PopulationStore:
             rel_file = ops[start_op_idx]["replace_table"]
             frame = self._normalize_keyed(pd.read_parquet(delta_path / rel_file), key_cols)
             if start_op_idx + 1 < len(ops):
-                frame = self._apply_operations(frame, ops[start_op_idx + 1 :], delta_path, key_cols, seen_keys=pd.DataFrame(columns=key_cols))
+                frame = self._apply_operations(
+                    frame,
+                    ops[start_op_idx + 1 :],
+                    delta_path,
+                    key_cols,
+                    seen_keys=pd.DataFrame(columns=key_cols),
+                )
             replay_start = start_idx + 1
 
         for d in deltas[replay_start:]:
