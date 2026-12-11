@@ -136,10 +136,7 @@ class PopulationStore:
         deltas = self.delta_names()
         idx = deltas.index(name)
         if idx == 0:
-            initial_pop = Population(
-                **{t: pd.read_parquet(delta_path / f"{t}.parquet") for t in _TABLE_NAMES}
-            )
-            self._write_population(initial_pop)
+            self._write_population(Population.from_dir(delta_path))
             return
 
         parent_name = deltas[idx - 1]
@@ -182,8 +179,7 @@ class PopulationStore:
         deltas = self.delta_names()
         if deltas and not self._is_committed(deltas[-1]):
             raise ValueError(f"Delta {deltas[-1]!r} has not been committed; commit or discard it first")
-        numbers = [self._delta_id(delta) for delta in deltas]
-        next_id = max(numbers, default=0) + 1
+        next_id = max((self._delta_id(delta) for delta in deltas), default=0) + 1
         delta_path = self.deltas_path / f"{next_id}_{name}"
         manifest_text: str | None = None
         if metadata is not None:
@@ -497,9 +493,9 @@ class PopulationStore:
             source_df = merged
         else:
             source_df = col_df
+        if existing := [c for c in val_cols if c in frame.columns]:
+            frame = frame.drop(columns=existing)
         for col in val_cols:
-            if col in frame.columns:
-                frame = frame.drop(columns=[col])
             frame[col] = source_df[col].array
         return frame
 
@@ -511,12 +507,14 @@ class PopulationStore:
     ) -> pd.DataFrame:
         start_idx = 0
         start_op_idx = 0
+        start_ops: list[dict[str, Any]] = []
         for idx in range(len(deltas) - 1, 0, -1):
             ops = self._load_manifest(deltas[idx])["tables"].get(table_name, [])
             for op_idx in range(len(ops) - 1, -1, -1):
                 if "replace_table" in ops[op_idx]:
                     start_idx = idx
                     start_op_idx = op_idx
+                    start_ops = ops
                     break
             if start_idx > 0:
                 break
@@ -526,13 +524,12 @@ class PopulationStore:
             replay_start = 1
         else:
             delta_path = self.deltas_path / deltas[start_idx]
-            ops = self._load_manifest(deltas[start_idx])["tables"].get(table_name, [])
-            rel_file = ops[start_op_idx]["replace_table"]
+            rel_file = start_ops[start_op_idx]["replace_table"]
             frame = self._normalize_keyed(pd.read_parquet(delta_path / rel_file), key_cols)
-            if start_op_idx + 1 < len(ops):
+            if start_op_idx + 1 < len(start_ops):
                 frame = self._apply_operations(
                     frame,
-                    ops[start_op_idx + 1 :],
+                    start_ops[start_op_idx + 1 :],
                     delta_path,
                     key_cols,
                     seen_keys=pd.DataFrame(columns=key_cols),
