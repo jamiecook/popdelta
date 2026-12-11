@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import re
 import shutil
@@ -66,21 +65,12 @@ class PopulationStore:
         )
         initial_delta_path = store.deltas_path / "1_initial_commit"
         initial_delta_path.mkdir()
-        state: dict[str, Any] = {}
-        for name in _TABLE_NAMES:
-            rel_path = f"1_initial_commit/{name}.parquet"
-            non_key_cols = [str(c) for c in population.table(name).columns if c not in keys[name]]
-            state[name] = {
-                "index": rel_path,
-                "files": {rel_path: non_key_cols} if non_key_cols else {},
-            }
         (initial_delta_path / "manifest.json").write_text(
             cls._dump_json(
                 {
                     "name": "Initial commit",
                     "parents": [],
                     "tables": {name: [] for name in _TABLE_NAMES},
-                    "state": state,
                 }
             )
         )
@@ -102,22 +92,49 @@ class PopulationStore:
         *,
         columns: dict[str, list[str]] | None = None,
     ) -> Population:
+        if columns is not None and (unknown := set(columns) - set(_TABLE_NAMES)):
+            raise ValueError(f"Unknown population table(s): {sorted(unknown)}")
         target_delta = self._resolve_delta(upto)
-        manifest = self._load_manifest_state(target_delta)
-        return self._read_from_state(manifest, columns=columns)
+        if not self._is_committed(target_delta):
+            raise ValueError(f"Delta {target_delta!r} has not been committed")
+
+        deltas = self.delta_names()
+        target_idx = deltas.index(target_delta)
+        keys_by_table = self._table_keys()
+        tables: dict[str, pd.DataFrame] = {}
+
+        for table_name in _TABLE_NAMES:
+            key_cols = keys_by_table[table_name]
+            frame = self._replay_table_upto(deltas[: target_idx + 1], table_name, key_cols)
+            if columns and table_name in columns:
+                req_cols = list(columns[table_name])
+                if missing := [col for col in req_cols if col not in frame.columns]:
+                    raise ValueError(f"Unknown column(s) {missing} for table {table_name!r}")
+                target_cols = [*(k for k in key_cols if k not in req_cols), *req_cols]
+                frame = frame[target_cols]
+            tables[table_name] = frame.reset_index(drop=True)
+
+        return Population(**tables)
 
     def apply_delta(self, name: str) -> None:
         delta_path = self.deltas_path / name
         manifest_path = delta_path / "manifest.json"
         manifest = cast(dict[str, Any], json.loads(manifest_path.read_text()))
-        if "state" in manifest:
-            self._write_population(self._read_from_state(manifest["state"]))
-            return
         deltas = self.delta_names()
         idx = deltas.index(name)
+        if idx == 0:
+            initial_pop = Population(
+                **{t: pd.read_parquet(delta_path / f"{t}.parquet") for t in _TABLE_NAMES}
+            )
+            self._write_population(initial_pop)
+            return
+
         parent_name = deltas[idx - 1]
-        parent_state = self._load_manifest_state(parent_name)
-        population = self._read_from_state(parent_state)
+        if "parents" in manifest:
+            self._write_population(self.play_commits(upto=name))
+            return
+
+        population = self.read()
         tables = {table_name: population.table(table_name).copy() for table_name in _TABLE_NAMES}
         keys_by_table = self._table_keys()
         seen_keys = self._collect_historical_keys(deltas[:idx], keys_by_table, manifest["tables"])
@@ -131,9 +148,6 @@ class PopulationStore:
 
         updated_population = Population(**tables)
         manifest["parents"] = [parent_name]
-        manifest["state"] = self._build_next_state(
-            name, delta_path, parent_name, parent_state, keys_by_table, manifest["tables"], updated_population
-        )
         manifest_path.write_text(self._dump_json(manifest))
         self._write_population(updated_population)
 
@@ -153,7 +167,7 @@ class PopulationStore:
 
     def create_delta(self, name: str, *, metadata: dict[str, Any] | None = None) -> Path:
         deltas = self.delta_names()
-        if deltas and not self._has_state(deltas[-1]):
+        if deltas and not self._is_committed(deltas[-1]):
             raise ValueError(f"Delta {deltas[-1]!r} has not been committed; commit or discard it first")
         numbers = [self._delta_id(delta) for delta in deltas]
         next_id = max(numbers, default=0) + 1
@@ -170,7 +184,7 @@ class PopulationStore:
 
     def discard_current_delta(self) -> None:
         deltas = self.delta_names()
-        if not deltas or self._has_state(deltas[-1]):
+        if not deltas or self._is_committed(deltas[-1]):
             raise ValueError("No uncommitted delta to discard")
         shutil.rmtree(self.deltas_path / deltas[-1])
 
@@ -212,9 +226,11 @@ class PopulationStore:
         operations: list[dict[str, Any]],
         key_cols: list[str],
     ) -> list[str]:
-        committed = [d for d in self.delta_names() if self._has_state(d)]
-        table_state = self._resolve_table_state(self._load_manifest_state(committed[-1]), table)
-        active = [col for file_cols in table_state["files"].values() for col in file_cols]
+        active = [
+            str(c)
+            for c in pd.read_parquet(self.current_state_path / f"{table}.parquet").columns
+            if c not in key_cols
+        ]
         for op in operations:
             action, val = next(iter(op.items()))
             if action == "replace_table":
@@ -474,143 +490,43 @@ class PopulationStore:
             frame[col] = source_df[col].array
         return frame
 
-    def _build_next_state(
+    def _replay_table_upto(
         self,
-        delta_name: str,
-        delta_path: Path,
-        parent_name: str,
-        parent_state: dict[str, Any],
-        keys_by_table: dict[str, list[str]],
-        operations_by_table: dict[str, list[dict[str, Any]]],
-        updated_population: Population,
-    ) -> dict[str, Any]:
-        next_state: dict[str, Any] = {}
-        for table_name in _TABLE_NAMES:
-            operations = operations_by_table.get(table_name, [])
-            if not operations:
-                parent_entry = parent_state[table_name]
-                next_state[table_name] = parent_entry if isinstance(parent_entry, str) else parent_name
-                continue
-
-            table_state = copy.deepcopy(self._resolve_table_state(parent_state, table_name))
-            key_cols = keys_by_table[table_name]
-            updated_frame = updated_population.table(table_name)
-            non_key_cols = [str(c) for c in updated_frame.columns if c not in key_cols]
-            if len(operations) == 1 and "replace_table" in operations[0]:
-                rel_state = f"{delta_name}/{operations[0]['replace_table']}"
-                next_state[table_name] = {
-                    "index": rel_state,
-                    "files": {rel_state: non_key_cols} if non_key_cols else {},
-                }
-                continue
-
-            op_kinds = {next(iter(op)) for op in operations}
-            if "replace_table" in op_kinds or "add_rows" in op_kinds:
-                state_file = f"{table_name}/state.parquet"
-                (delta_path / table_name).mkdir(parents=True, exist_ok=True)
-                updated_frame.to_parquet(delta_path / state_file, index=False)
-                rel_state = f"{delta_name}/{state_file}"
-                next_state[table_name] = {
-                    "index": rel_state,
-                    "files": {rel_state: non_key_cols} if non_key_cols else {},
-                }
-                continue
-
-            if "delete_rows" in op_kinds:
-                index_file = f"{table_name}/index.parquet"
-                (delta_path / table_name).mkdir(parents=True, exist_ok=True)
-                updated_frame[key_cols].to_parquet(delta_path / index_file, index=False)
-                table_state["index"] = f"{delta_name}/{index_file}"
-
-            self._update_column_pointers(
-                delta_name, delta_path, table_name, operations, table_state, key_cols, updated_frame
-            )
-            next_state[table_name] = table_state
-
-        return next_state
-
-    @staticmethod
-    def _remove_columns_from_files(files: dict[str, list[str]], cols: list[str]) -> None:
-        drop = set(cols)
-        for file_path in list(files):
-            remaining = [c for c in files[file_path] if c not in drop]
-            if remaining:
-                files[file_path] = remaining
-            else:
-                del files[file_path]
-
-    @staticmethod
-    def _assign_columns_to_file(files: dict[str, list[str]], rel_path: str, cols: list[str]) -> None:
-        PopulationStore._remove_columns_from_files(files, cols)
-        files.setdefault(rel_path, []).extend(cols)
-
-    @staticmethod
-    def _update_column_pointers(
-        delta_name: str,
-        delta_path: Path,
+        deltas: list[str],
         table_name: str,
-        operations: list[dict[str, Any]],
-        table_state: dict[str, Any],
         key_cols: list[str],
-        updated_frame: pd.DataFrame,
-    ) -> None:
-        files: dict[str, list[str]] = table_state["files"]
-        for op_idx, op in enumerate(operations):
-            action, value = next(iter(op.items()))
-            if action == "delete_columns":
-                PopulationStore._remove_columns_from_files(files, list(value))
-                continue
-            if action not in {"replace_columns", "add_columns"}:
-                continue
-            for expected_cols, rel_op_path in PopulationStore._iter_column_op_files(action, value):
-                op_df = pd.read_parquet(delta_path / rel_op_path)
-                is_keyed = set(key_cols).issubset(op_df.columns) and len(op_df.columns) > len(key_cols)
-                cols = expected_cols or [str(c) for c in op_df.columns if c not in key_cols]
-                if is_keyed:
-                    target_rel = f"{delta_name}/{rel_op_path}"
-                else:
-                    state_col_rel = f"{table_name}/col_{op_idx}.parquet"
-                    (delta_path / table_name).mkdir(parents=True, exist_ok=True)
-                    live_cols = [c for c in cols if c in updated_frame.columns]
-                    if live_cols:
-                        updated_frame[[*key_cols, *live_cols]].to_parquet(delta_path / state_col_rel, index=False)
-                    target_rel = f"{delta_name}/{state_col_rel}"
-                PopulationStore._assign_columns_to_file(files, target_rel, cols)
+    ) -> pd.DataFrame:
+        start_idx = 0
+        start_op_idx = 0
+        for idx in range(len(deltas) - 1, 0, -1):
+            ops = self._load_manifest(deltas[idx])["tables"].get(table_name, [])
+            for op_idx in range(len(ops) - 1, -1, -1):
+                if "replace_table" in ops[op_idx]:
+                    start_idx = idx
+                    start_op_idx = op_idx
+                    break
+            if start_idx > 0:
+                break
 
-    def _read_from_state(
-        self,
-        state: dict[str, Any],
-        *,
-        columns: dict[str, list[str]] | None = None,
-    ) -> Population:
-        if columns is not None and (unknown := set(columns) - set(_TABLE_NAMES)):
-            raise ValueError(f"Unknown population table(s): {sorted(unknown)}")
+        if start_idx == 0:
+            frame = pd.read_parquet(self.deltas_path / deltas[0] / f"{table_name}.parquet")
+            replay_start = 1
+        else:
+            delta_path = self.deltas_path / deltas[start_idx]
+            ops = self._load_manifest(deltas[start_idx])["tables"].get(table_name, [])
+            rel_file = ops[start_op_idx]["replace_table"]
+            frame = self._normalize_keyed(pd.read_parquet(delta_path / rel_file), key_cols)
+            if start_op_idx + 1 < len(ops):
+                frame = self._apply_operations(frame, ops[start_op_idx + 1 :], delta_path, key_cols, seen_keys=pd.DataFrame(columns=key_cols))
+            replay_start = start_idx + 1
 
-        keys_by_table = self._table_keys()
-        tables: dict[str, pd.DataFrame] = {}
-        for table_name in _TABLE_NAMES:
-            table_state = self._resolve_table_state(state, table_name)
-            key_cols = keys_by_table[table_name]
-            files_map: dict[str, list[str]] = table_state["files"]
-            non_key_cols = [col for file_cols in files_map.values() for col in file_cols]
-            available_cols = [*key_cols, *non_key_cols]
-            req_cols = list(columns[table_name]) if columns and table_name in columns else available_cols
-            if missing := [col for col in req_cols if col not in available_cols]:
-                raise ValueError(f"Unknown column(s) {missing} for table {table_name!r}")
-            target_cols = [*(k for k in key_cols if k not in req_cols), *req_cols]
-            wanted_non_key = set(target_cols) - set(key_cols)
-
-            base_df = pd.read_parquet(self.deltas_path / table_state["index"], columns=key_cols).copy()
-            for rel_source, source_cols in files_map.items():
-                needed = [col for col in source_cols if col in wanted_non_key]
-                if not needed:
-                    continue
-                piece = pd.read_parquet(self.deltas_path / rel_source, columns=[*key_cols, *needed])
-                base_df = base_df.merge(piece, on=key_cols, how="left", validate="one_to_one")
-
-            tables[table_name] = base_df[target_cols].reset_index(drop=True)
-
-        return Population(**tables)
+        for d in deltas[replay_start:]:
+            ops = self._load_manifest(d)["tables"].get(table_name, [])
+            if ops:
+                frame = self._apply_operations(
+                    frame, ops, self.deltas_path / d, key_cols, seen_keys=pd.DataFrame(columns=key_cols)
+                )
+        return frame
 
     def _collect_historical_keys(
         self,
@@ -623,13 +539,14 @@ class PopulationStore:
             if not any("add_rows" in op or "replace_table" in op for op in ops):
                 continue
             key_cols = keys_by_table[name]
-            index_paths = dict.fromkeys(
-                self._resolve_table_state(self._load_manifest_state(d), name)["index"] for d in prior_deltas
-            )
-            frames = [pd.read_parquet(self.deltas_path / rel, columns=key_cols) for rel in index_paths]
-            seen[name] = (
-                pd.concat(frames, ignore_index=True).drop_duplicates() if frames else pd.DataFrame(columns=key_cols)
-            )
+            frames = [pd.read_parquet(self.deltas_path / prior_deltas[0] / f"{name}.parquet", columns=key_cols)]
+            for d in prior_deltas[1:]:
+                for op in self._load_manifest(d)["tables"].get(name, []):
+                    if "add_rows" in op:
+                        frames.append(pd.read_parquet(self.deltas_path / d / op["add_rows"], columns=key_cols))
+                    elif "replace_table" in op:
+                        frames.append(pd.read_parquet(self.deltas_path / d / op["replace_table"], columns=key_cols))
+            seen[name] = pd.concat(frames, ignore_index=True).drop_duplicates()
         return seen
 
     def _table_keys(self) -> dict[str, list[str]]:
@@ -640,34 +557,20 @@ class PopulationStore:
             raise ValueError(f"Unsupported population store format: {meta.get('format')!r}")
         return {name: list(meta["tables"][name]["key"]) for name in _TABLE_NAMES}
 
-    def _resolve_table_state(self, state: dict[str, Any], table_name: str) -> dict[str, Any]:
-        entry = state[table_name]
-        if isinstance(entry, str):
-            target_state = self._load_manifest_state(entry)
-            resolved = target_state.get(table_name)
-            if not isinstance(resolved, dict):
-                raise ValueError(
-                    f"State pointer for {table_name!r} in {entry!r} must resolve to a state block in one hop"
-                )
-            return resolved
-        if isinstance(entry, dict):
-            return entry
-        raise ValueError(f"Invalid state entry for table {table_name!r}: {entry!r}")
-
-    def _has_state(self, delta_name: str) -> bool:
+    def _is_committed(self, delta_name: str) -> bool:
         manifest_path = self.deltas_path / delta_name / "manifest.json"
-        return manifest_path.exists() and "state" in json.loads(manifest_path.read_text())
+        return manifest_path.exists() and "parents" in json.loads(manifest_path.read_text())
 
-    def _load_manifest_state(self, delta_name: str) -> dict[str, Any]:
-        if not self._has_state(delta_name):
+    def _load_manifest(self, delta_name: str) -> dict[str, Any]:
+        manifest_path = self.deltas_path / delta_name / "manifest.json"
+        if not manifest_path.exists():
             raise ValueError(f"Delta {delta_name!r} has not been committed")
-        manifest = cast(dict[str, Any], json.loads((self.deltas_path / delta_name / "manifest.json").read_text()))
-        return cast(dict[str, Any], manifest["state"])
+        return cast(dict[str, Any], json.loads(manifest_path.read_text()))
 
     def _resolve_delta(self, upto: str | int | None) -> str:
         deltas = self.delta_names()
         if upto is None:
-            return [d for d in deltas if self._has_state(d)][-1]
+            return [d for d in deltas if self._is_committed(d)][-1]
         if upto in deltas:
             return str(upto)
         target = str(upto)

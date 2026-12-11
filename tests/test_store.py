@@ -235,7 +235,7 @@ def test_keyed_columns_whole_table_updates_and_play_commits(tmp_path):
     assert isinstance(pop_2025.persons["status"].dtype, pd.CategoricalDtype)
     assert str(pop_2025.persons["score"].dtype) == "Int64"
 
-    # Row deletion only wrote an updated index in 2_2025 while inheriting household_id from 1_initial_commit
+    # Row deletion only wrote an updated key list in 2_2025 without rewriting untouched tables
     manifest_2025 = json.loads((store.deltas_path / "2_2025" / "manifest.json").read_text())
     assert manifest_2025["tables"]["persons"][0] == {
         "replace_columns": {"file": "persons/replace_age_0.parquet", "columns": ["age"]}
@@ -243,15 +243,7 @@ def test_keyed_columns_whole_table_updates_and_play_commits(tmp_path):
     assert manifest_2025["tables"]["persons"][2] == {
         "add_columns": {"file": "persons/add_score_2.parquet", "columns": ["score"]}
     }
-    assert manifest_2025["state"]["households"] == "1_initial_commit"
-    assert manifest_2025["state"]["vehicles"] == "1_initial_commit"
-    assert manifest_2025["state"]["persons"]["index"] == "2_2025/persons/index.parquet"
-    assert manifest_2025["state"]["persons"]["files"]["1_initial_commit/persons.parquet"] == [
-        "household_id",
-        "obsolete_field",
-    ]
-    assert manifest_2025["state"]["persons"]["files"]["2_2025/persons/replace_age_0.parquet"] == ["age"]
-    assert manifest_2025["state"]["persons"]["files"]["2_2025/persons/col_2.parquet"] == ["score"]
+    assert "state" not in manifest_2025
 
     # Commit 3 ("2030"): Whole-table replacement for vehicles (e.g. from a fleet model)
     store.create_delta("2030")
@@ -265,15 +257,9 @@ def test_keyed_columns_whole_table_updates_and_play_commits(tmp_path):
     store.add_to_current_delta(table="vehicles", table_data=new_vehicles)
     pop_2030 = store.commit_current_delta()
 
-    # Single replace_table op points state directly at replace_table_0.parquet without duplicating state.parquet
     manifest_2030 = json.loads((store.deltas_path / "3_2030" / "manifest.json").read_text())
-    assert manifest_2030["state"]["households"] == "1_initial_commit"
-    assert manifest_2030["state"]["persons"] == "2_2025"
-    assert manifest_2030["state"]["vehicles"] == {
-        "index": "3_2030/vehicles/replace_table_0.parquet",
-        "files": {"3_2030/vehicles/replace_table_0.parquet": ["powertrain"]},
-    }
-    assert not (store.deltas_path / "3_2030/vehicles/state.parquet").exists()
+    assert manifest_2030["tables"]["vehicles"] == [{"replace_table": "vehicles/replace_table_0.parquet"}]
+    assert "state" not in manifest_2030
 
     # Arbitrary commit checkout via play_commits(upto="2025") and integer year play_commits(upto=2025)
     replayed_2025 = store.play_commits(upto="2025")
@@ -328,7 +314,7 @@ def test_reusing_deleted_key_raises_error(tmp_path):
         store_replace.commit_current_delta()
 
 
-def test_multi_column_set_files_and_one_hop_state_compaction(tmp_path):
+def test_multi_column_set_files(tmp_path):
     store = PopulationStore.create(tmp_path / "population", make_population())
 
     # store.json holds table key definitions once at the store root
@@ -365,12 +351,7 @@ def test_multi_column_set_files_and_one_hop_state_compaction(tmp_path):
             }
         }
     ]
-    assert manifest_2["state"]["households"] == "1_initial_commit"
-    assert manifest_2["state"]["vehicles"] == "1_initial_commit"
-    assert manifest_2["state"]["persons"]["files"] == {
-        "1_initial_commit/persons.parquet": ["household_id", "age", "obsolete_field"],
-        "2_2025_employment/persons/add_0.parquet": ["employment_status", "industry", "hours_worked"],
-    }
+    assert "state" not in manifest_2
 
     # Replace all remaining columns from 1_initial_commit/persons.parquet + delete obsolete_field:
     # 1_initial_commit/persons.parquet should drop out of `files` once none of its non-key columns remain live
@@ -391,14 +372,7 @@ def test_multi_column_set_files_and_one_hop_state_compaction(tmp_path):
     pop_3 = store.commit_current_delta()
 
     manifest_3 = json.loads((store.deltas_path / "3_2030_update" / "manifest.json").read_text())
-    # Untouched tables still point directly to 1_initial_commit (one-hop invariant, never chained via 2_2025_employment)
-    assert manifest_3["state"]["households"] == "1_initial_commit"
-    assert manifest_3["state"]["vehicles"] == "1_initial_commit"
-    assert manifest_3["state"]["persons"]["index"] == "1_initial_commit/persons.parquet"
-    assert manifest_3["state"]["persons"]["files"] == {
-        "2_2025_employment/persons/add_0.parquet": ["employment_status", "industry", "hours_worked"],
-        "3_2030_update/persons/replace_0.parquet": ["household_id", "age"],
-    }
+    assert "state" not in manifest_3
 
     # Selective projection of one column from a multi-column set file
     industry_only = store.play_commits(upto="2030_update", columns={"persons": ["industry"]})
@@ -407,12 +381,6 @@ def test_multi_column_set_files_and_one_hop_state_compaction(tmp_path):
     assert store.play_commits(upto="2030_update") == pop_3
     for delta_name in store.delta_names():
         assert store.play_commits(upto=delta_name) == replay_operations_from_genesis(store, delta_name)
-
-    # Enforcing the one-hop invariant: a chained pointer raises ValueError
-    manifest_3["state"]["households"] = "2_2025_employment"
-    (store.deltas_path / "3_2030_update" / "manifest.json").write_text(json.dumps(manifest_3))
-    with pytest.raises(ValueError, match="must resolve to a state block in one hop"):
-        store.play_commits(upto="2030_update")
 
 
 def test_column_validation_and_store_format_checks(tmp_path):

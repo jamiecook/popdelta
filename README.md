@@ -108,8 +108,7 @@ population/
     ├── 2_second_commit/
     │   ├── manifest.json
     │   └── persons/
-    │       ├── add_rows_0.parquet
-    │       └── state.parquet
+    │       └── add_rows_0.parquet
     └── 3_column_manipulation/
         ├── manifest.json
         └── persons/
@@ -118,12 +117,8 @@ population/
 ```
 
 `store.json` is written once at store creation and records the primary key column(s) of each table.
-Each delta has a JSON manifest. The `tables` operation list records what changed and preserves order,
-so a replacement column can cover rows created by an earlier `add_rows` operation. The `state` block
-records the resulting table state: for each table modified by the delta, `index` names the file
-holding its current primary keys and `files` maps each Parquet file to the active non-key columns it
-owns. Tables the delta did not touch are recorded as a single string naming the delta that last
-modified them, so resolving any table requires at most one extra manifest read and nothing is copied:
+Each delta has a JSON manifest whose `tables` operation list records what changed and preserves order,
+so a replacement column can cover rows created by an earlier `add_rows` operation:
 
 ```json
 {
@@ -147,26 +142,11 @@ modified them, so resolving any table requires at most one extra manifest read a
         }
       }
     ]
-  },
-  "state": {
-    "households": "1_initial_commit",
-    "persons": {
-      "index": "2_second_commit/persons/state.parquet",
-      "files": {
-        "2_second_commit/persons/state.parquet": ["household_id"],
-        "3_column_manipulation/persons/replace_age_0.parquet": ["age"],
-        "3_column_manipulation/persons/add_new_column_2.parquet": ["new_column"]
-      }
-    },
-    "vehicles": "1_initial_commit"
   }
 }
 ```
 
-`add_rows` and `delete_rows` refer to Parquet tables. Growing a table's row set (`add_rows`) writes a
-consolidated `state.parquet` checkpoint for that table, whereas deleting rows writes only a new key
-index and existing column files stay valid. A column file contains the table's key columns plus one or
-more named columns (a multi-column DataFrame writes a single column-set file), and it is matched to rows
+`add_rows` and `delete_rows` refer to Parquet tables (`delete_rows` only needs the key columns). A column file contains the table's key columns plus one or more named columns (a multi-column DataFrame writes a single column-set file), and it is matched to rows
 by key rather than by position. A plain Series (or single-column DataFrame without keys) is still
 accepted and is assigned in key order. Tables are always stored and returned sorted by key, with key
 columns first and newly added or replaced columns appended at the end. Keys must be unique and
@@ -194,7 +174,8 @@ in that order.
 
 ## Reading earlier states
 
-Any committed population can be read straight from its manifest:
+Any committed population can be replayed up to a specific commit (starting from the most recent
+`replace_table` checkpoint for each table):
 
 ```python
 pop_second = store.play_commits(upto="second_commit")
@@ -202,8 +183,8 @@ pop_second = store.play_commits(upto="second_commit")
 
 `upto` accepts a full delta directory name (`"2_second_commit"`), a numeric ID or year (`2` or
 `2025`), or a descriptive name (`"second_commit"`). An ambiguous reference raises an error instead
-of guessing. Pass `columns=` to read only what you need. Only the files holding the requested
-columns are opened, and primary key columns are always included automatically:
+of guessing. Pass `columns=` to project only the columns you need (primary key columns are always
+included automatically):
 
 ```python
 ages = store.play_commits(upto="second_commit", columns={"persons": ["age"]})
