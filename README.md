@@ -5,9 +5,8 @@
 A population is a collection of related tables, such as households, persons, and vehicles. A
 population delta describes how one population state becomes the next: rows may be added or removed,
 and columns may be added, removed, or replaced. This makes an evolution from one simulation year to
-the next inspectable and reproducible, much like a commit records a change to source code. Like a
-commit, each delta also records the full state it produces, so any earlier population can be read
-back directly without replaying history.
+the next inspectable and reproducible, much like a commit records a change to source code. Any earlier
+population can be reconstructed by replaying deltas up to that commit.
 
 ## Installation
 

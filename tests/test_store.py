@@ -35,7 +35,7 @@ def write_delta(store: PopulationStore, name: str, operations: list[dict], files
 
 
 def replay_operations_from_genesis(store: PopulationStore, upto: str) -> Population:
-    """Reference sequential operation replay from 1_initial_commit without using manifest['state']."""
+    """Reference sequential operation replay from 1_initial_commit."""
     deltas = store.delta_names()
     store_meta = json.loads((store.path / "store.json").read_text())
     key_cols = {name: list(store_meta["tables"][name]["key"]) for name in ("households", "persons", "vehicles")}
@@ -288,7 +288,7 @@ def test_keyed_columns_whole_table_updates_and_play_commits(tmp_path):
     assert list(projected.persons.columns) == ["person_id", "age"]
     assert list(projected.households.columns) == ["household_id"]
 
-    # Verify tree-based play_commits matches sequential operation replay across all commits (including dtypes)
+    # Verify play_commits matches sequential operation replay across all commits (including dtypes)
     for delta_name in store.delta_names():
         assert store.play_commits(upto=delta_name) == replay_operations_from_genesis(store, delta_name)
 
@@ -369,8 +369,7 @@ def test_multi_column_set_files(tmp_path):
     ]
     assert "state" not in manifest_2
 
-    # Replace all remaining columns from 1_initial_commit/persons.parquet + delete obsolete_field:
-    # 1_initial_commit/persons.parquet should drop out of `files` once none of its non-key columns remain live
+    # Replace all remaining columns from 1_initial_commit/persons.parquet + delete obsolete_field
     store.create_delta("2030_update")
     store.add_to_current_delta(
         table="persons",
@@ -411,13 +410,6 @@ def test_column_validation_and_store_format_checks(tmp_path):
         store.create_delta("bad_meta", metadata={"bad": {1, 2, 3}})
     assert store.delta_names() == ["1_initial_commit"]
 
-    # Round-trip _dump_json with strings containing brackets, commas, and escaped quotes
-    tricky = {
-        "note": 'values like ["a", "b"], [1, 2], and "escaped" quotes',
-        "list": ["alpha", 'beta "quoted"', "gamma, [delta]"],
-    }
-    assert json.loads(PopulationStore._dump_json(tricky)) == tricky
-
     store.create_delta("validation_checks")
 
     # Headless multi-column DataFrames are rejected (require keys for column sets)
@@ -434,18 +426,25 @@ def test_column_validation_and_store_format_checks(tmp_path):
             columns={"add": pd.DataFrame({"household_id": [1, 2], "powertrain": ["bev", "icev"]})},
         )
 
-    # Enforce add vs. replace column existence semantics
+    # Enforce add vs. replace column existence semantics at commit time
+    store.add_to_current_delta(
+        table="persons",
+        columns={"replace": pd.DataFrame({"person_id": [1, 2, 3, 4, 5], "nonexistent": [1, 2, 3, 4, 5]})},
+    )
     with pytest.raises(ValueError, match=r"Cannot replace unknown column\(s\) \['nonexistent'\]"):
-        store.add_to_current_delta(
-            table="persons",
-            columns={"replace": pd.DataFrame({"person_id": [1, 2, 3, 4, 5], "nonexistent": [1, 2, 3, 4, 5]})},
-        )
-    with pytest.raises(ValueError, match=r"Cannot add existing column\(s\) \['age'\]"):
-        store.add_to_current_delta(
-            table="persons",
-            columns={"add": pd.DataFrame({"person_id": [1, 2, 3, 4, 5], "age": [21, 19, 46, 43, 13]})},
-        )
+        store.commit_current_delta()
+    store.discard_current_delta()
 
+    store.create_delta("validation_checks_add")
+    store.add_to_current_delta(
+        table="persons",
+        columns={"add": pd.DataFrame({"person_id": [1, 2, 3, 4, 5], "age": [21, 19, 46, 43, 13]})},
+    )
+    with pytest.raises(ValueError, match=r"Cannot add existing column\(s\) \['age'\]"):
+        store.commit_current_delta()
+    store.discard_current_delta()
+
+    store.create_delta("within_delta_key_reuse")
     # Within-delta key reuse (add key 6, delete key 6, re-add key 6 in the same delta) is rejected
     new_row = pd.DataFrame({"person_id": [6], "household_id": [2], "age": [30], "obsolete_field": [False]})
     store.add_to_current_delta(table="persons", rows={"add": new_row})

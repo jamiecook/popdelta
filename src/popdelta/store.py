@@ -179,7 +179,7 @@ class PopulationStore:
         deltas = self.delta_names()
         if deltas and not self._is_committed(deltas[-1]):
             raise ValueError(f"Delta {deltas[-1]!r} has not been committed; commit or discard it first")
-        next_id = max((self._delta_id(delta) for delta in deltas), default=0) + 1
+        next_id = max((int(d.split("_", 1)[0]) for d in deltas), default=0) + 1
         delta_path = self.deltas_path / f"{next_id}_{name}"
         manifest_text: str | None = None
         if metadata is not None:
@@ -224,32 +224,8 @@ class PopulationStore:
             self._add_table_replacement(table, delta_path, operations, table_data, key_cols)
         else:
             self._add_row_operations(table, delta_path, operations, rows or {})
-            active_cols = self._active_non_key_columns(table, delta_path, operations, key_cols) if columns else []
-            self._add_column_operations(table, delta_path, operations, columns or {}, key_cols, active_cols)
+            self._add_column_operations(table, delta_path, operations, columns or {}, key_cols)
         manifest_path.write_text(self._dump_json(manifest))
-
-    def _active_non_key_columns(
-        self,
-        table: str,
-        delta_path: Path,
-        operations: list[dict[str, Any]],
-        key_cols: list[str],
-    ) -> list[str]:
-        active = [
-            str(c)
-            for c in pd.read_parquet(self.current_state_path / f"{table}.parquet").columns
-            if c not in key_cols
-        ]
-        for op in operations:
-            action, val = next(iter(op.items()))
-            if action == "replace_table":
-                active = [str(c) for c in pd.read_parquet(delta_path / val).columns if c not in key_cols]
-            elif action == "delete_columns":
-                active = [c for c in active if c not in val]
-            elif action in {"replace_columns", "add_columns"}:
-                cols = val["columns"]
-                active = [*(c for c in active if c not in cols), *cols]
-        return active
 
     @staticmethod
     def _add_table_replacement(
@@ -261,7 +237,6 @@ class PopulationStore:
     ) -> None:
         if not isinstance(table_data, pd.DataFrame):
             raise TypeError("Replacement table must be a pandas DataFrame")
-        # TODO: Record commit-time table effect summaries (rows/columns added, deleted, changed).
         normalized = PopulationStore._normalize_keyed(table_data, key_cols)
         file_name = f"{table}/replace_table_{len(operations)}.parquet"
         (delta_path / table).mkdir(parents=True, exist_ok=True)
@@ -290,49 +265,34 @@ class PopulationStore:
         operations: list[dict[str, Any]],
         columns: dict[str, Any],
         key_cols: list[str],
-        active_cols: list[str],
     ) -> None:
         for action, values in columns.items():
             if action == "delete":
                 if not isinstance(values, list):
                     raise TypeError("Deleted columns must be a list")
                 PopulationStore._reject_key_columns(values, key_cols)
-                active_cols[:] = [c for c in active_cols if c not in values]
                 operations.append({"delete_columns": values})
                 continue
-            val_cols, frame = PopulationStore._prepare_column_input(action, values, key_cols, active_cols)
+            if action == "replace":
+                if isinstance(values, pd.Series):
+                    val_cols, frame = [str(values.name)], values.to_frame()
+                elif isinstance(values, pd.DataFrame):
+                    val_cols, frame = PopulationStore._extract_column_frame(values, key_cols)
+                else:
+                    raise TypeError("Replacement column must be a pandas Series or DataFrame")
+            elif action == "add":
+                if not isinstance(values, pd.DataFrame):
+                    raise TypeError("Added columns must be a pandas DataFrame")
+                val_cols, frame = PopulationStore._extract_column_frame(values, key_cols)
+            else:
+                raise ValueError(f"Unsupported column action: {action}")
+            PopulationStore._reject_key_columns(val_cols, key_cols)
             operation = "replace_columns" if action == "replace" else "add_columns"
             stem = f"{action}_{val_cols[0]}" if len(val_cols) == 1 else action
             file_name = f"{table}/{stem}_{len(operations)}.parquet"
             (delta_path / table).mkdir(parents=True, exist_ok=True)
             frame.to_parquet(delta_path / file_name, index=False)
             operations.append({operation: {"file": file_name, "columns": val_cols}})
-
-    @staticmethod
-    def _prepare_column_input(
-        action: str,
-        values: Any,
-        key_cols: list[str],
-        active_cols: list[str],
-    ) -> tuple[list[str], pd.DataFrame]:
-        if action == "replace":
-            if isinstance(values, pd.Series):
-                val_cols, frame = [str(values.name)], values.to_frame()
-            elif isinstance(values, pd.DataFrame):
-                val_cols, frame = PopulationStore._extract_column_frame(values, key_cols)
-            else:
-                raise TypeError("Replacement column must be a pandas Series or DataFrame")
-        elif action == "add":
-            if not isinstance(values, pd.DataFrame):
-                raise TypeError("Added columns must be a pandas DataFrame")
-            val_cols, frame = PopulationStore._extract_column_frame(values, key_cols)
-        else:
-            raise ValueError(f"Unsupported column action: {action}")
-        PopulationStore._reject_key_columns(val_cols, key_cols)
-        PopulationStore._validate_column_op(val_cols, active_cols, is_replace=(action == "replace"))
-        if action == "add":
-            active_cols.extend(val_cols)
-        return val_cols, frame
 
     @staticmethod
     def _validate_column_op(val_cols: list[str], existing_cols: list[str] | pd.Index, *, is_replace: bool) -> None:
@@ -593,7 +553,7 @@ class PopulationStore:
         matches = [
             d
             for d in deltas
-            if d.split("_", 1)[1] == target or (target.isdigit() and self._delta_id(d) == int(target))
+            if d.split("_", 1)[1] == target or (target.isdigit() and int(d.split("_", 1)[0]) == int(target))
         ]
         if len(matches) == 1:
             return matches[0]
@@ -612,21 +572,8 @@ class PopulationStore:
 
     @staticmethod
     def _dump_json(data: dict[str, Any]) -> str:
-        raw = json.dumps(data, indent=2)
-        compact = re.sub(
-            r"\[(?:\s*\"(?:[^\"\\]|\\.)*\"\s*,?)*\s*\]",
-            lambda m: json.dumps(json.loads(m.group(0))),
-            raw,
-        )
-        return compact + "\n"
+        return json.dumps(data, indent=2) + "\n"
 
     def _write_population(self, population: Population) -> None:
         for name in _TABLE_NAMES:
             population.table(name).to_parquet(self.current_state_path / f"{name}.parquet", index=False)
-
-    @staticmethod
-    def _delta_id(name: str) -> int:
-        match = _DELTA_NAME.fullmatch(name)
-        if match is None:
-            raise ValueError(f"Delta directory must be named '<number>_<name>': {name}")
-        return int(match.group(1))
